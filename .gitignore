@@ -1,0 +1,6 @@
+# Configuracion local del IDE
+.idea/
+*.iml
+
+# Archivos generados
+__pycache__/

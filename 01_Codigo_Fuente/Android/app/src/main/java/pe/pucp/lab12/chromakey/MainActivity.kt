@@ -4,8 +4,8 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.os.Build
 import android.os.Bundle
@@ -27,6 +27,7 @@ import androidx.appcompat.widget.SwitchCompat
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -53,7 +54,7 @@ class MainActivity : AppCompatActivity() {
 
     // ---- Parametros (se leen desde el hilo de analisis, por eso @Volatile) ----
     @Volatile private var algoritmo = 1            // 0 binario, 1 gradual
-    @Volatile private var t1 = 50
+    @Volatile private var t1 = 80
     @Volatile private var t2 = 120
     @Volatile private var simd = true
     @Volatile private var multihilo = true
@@ -89,17 +90,17 @@ class MainActivity : AppCompatActivity() {
         if (uri == null) return@registerForActivityResult
         thread {
             try {
-                // Primero se leen solo las dimensiones para no cargar imagenes enormes
-                val opc = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opc) }
-                var muestreo = 1
-                while (opc.outWidth / muestreo > 2048 || opc.outHeight / muestreo > 2048) muestreo *= 2
-                val opc2 = BitmapFactory.Options().apply {
-                    inSampleSize = muestreo
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                // ImageDecoder aplica la orientacion EXIF (BitmapFactory no lo hace)
+                val fuente = ImageDecoder.createSource(contentResolver, uri)
+                val leido = ImageDecoder.decodeBitmap(fuente) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE   // memoria accesible desde C++
+                    var muestreo = 1   // reduce imagenes enormes antes de cargarlas
+                    while (info.size.width / muestreo > 2048 || info.size.height / muestreo > 2048) muestreo *= 2
+                    decoder.setTargetSampleSize(muestreo)
                 }
-                val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opc2) }
-                if (bmp != null && ChromaNative.setBackground(bmp)) {
+                val bmp = if (leido.config == Bitmap.Config.ARGB_8888) leido
+                          else leido.copy(Bitmap.Config.ARGB_8888, false)
+                if (ChromaNative.setBackground(bmp)) {
                     runOnUiThread { Toast.makeText(this, "Fondo cargado (${bmp.width}x${bmp.height})", Toast.LENGTH_SHORT).show() }
                 } else {
                     runOnUiThread { Toast.makeText(this, "No se pudo cargar la imagen", Toast.LENGTH_SHORT).show() }
@@ -147,13 +148,14 @@ class MainActivity : AppCompatActivity() {
         // Algoritmo
         findViewById<RadioGroup>(R.id.rgAlgoritmo).setOnCheckedChangeListener { _, id ->
             algoritmo = if (id == R.id.rbBinario) 0 else 1
+            actualizarUmbrales()
         }
 
         // Umbrales
         val sb1 = findViewById<SeekBar>(R.id.sbT1)
         val sb2 = findViewById<SeekBar>(R.id.sbT2)
-        sb1.setOnSeekBarChangeListener(barra { v -> t1 = v; txtT1.text = "T1 = $v" })
-        sb2.setOnSeekBarChangeListener(barra { v -> t2 = v; txtT2.text = "T2 (T en binario) = $v" })
+        sb1.setOnSeekBarChangeListener(barra { v -> t1 = v; actualizarUmbrales() })
+        sb2.setOnSeekBarChangeListener(barra { v -> t2 = v; actualizarUmbrales() })
 
         // SIMD / hilos
         findViewById<SwitchCompat>(R.id.swSimd).setOnCheckedChangeListener { _, c -> simd = c }
@@ -179,6 +181,15 @@ class MainActivity : AppCompatActivity() {
             true
         }
         imgO.setOnTouchListener(tocar); imgM.setOnTouchListener(tocar); imgP.setOnTouchListener(tocar)
+    }
+
+    /** Muestra los umbrales y, si el nucleo C++ los ajusta (gradual exige T1 < T2), el valor usado. */
+    private fun actualizarUmbrales() {
+        val gradual = algoritmo == 1
+        val t2Usado = if (gradual) maxOf(t2, 1) else t2          // misma regla que hacer_const()
+        val t1Usado = if (gradual) minOf(t1, t2Usado - 1) else t1
+        txtT1.text = if (t1Usado == t1) "T1 = $t1" else "T1 = $t1 (se usa $t1Usado: debe ser menor que T2)"
+        txtT2.text = if (t2Usado == t2) "T2 (T en binario) = $t2" else "T2 (T en binario) = $t2 (se usa $t2Usado)"
     }
 
     private fun adaptador(items: List<String>) =
@@ -224,7 +235,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun vincularCamara() {
         val prov = proveedor ?: return
+        // Sin esto CameraX prefiere 4:3 y no entrega 1280x720 ni 1920x1080 aunque se pidan
+        val es16a9 = resolucionActual.width * 9 == resolucionActual.height * 16
+        val aspecto = if (es16a9) AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+                      else AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
         val selectorRes = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(aspecto)
             .setResolutionStrategy(ResolutionStrategy(resolucionActual, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
             .build()
         val analisis = ImageAnalysis.Builder()
@@ -332,18 +348,26 @@ class MainActivity : AppCompatActivity() {
     private fun ejecutarBenchmark() {
         if (midiendo) return
         midiendo = true
-        txtStats.text = "Midiendo rendimiento... (puede tardar 1-3 minutos, no cierres la app)"
+        txtStats.text = "Midiendo rendimiento... (puede tardar varios minutos, no cierres la app)"
         thread {
-            val csv = ChromaNative.benchmark(30, 8)
-            val info = "Modelo: ${Build.MANUFACTURER} ${Build.MODEL}\nABI: ${Build.SUPPORTED_ABIS.joinToString()}\n" +
-                    "Nucleos: ${Runtime.getRuntime().availableProcessors()}\nAndroid: ${Build.VERSION.RELEASE}\n" +
-                    "SIMD: " + (if (Build.SUPPORTED_ABIS[0].startsWith("arm")) "NEON real" else "NEON traducido a SSE (NEON_2_SSE.h)") + "\n"
-            val marca = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val ok = ImageSaver.guardarTexto(this, "mediciones_$marca.csv", "text/csv", csv) and
-                    ImageSaver.guardarTexto(this, "info_dispositivo_$marca.txt", "text/plain", info)
-            midiendo = false
+            val resultado = try {
+                val csv = ChromaNative.benchmark(30, 8)
+                val info = "Modelo: ${Build.MANUFACTURER} ${Build.MODEL}\nABI: ${Build.SUPPORTED_ABIS.joinToString()}\n" +
+                        "Nucleos: ${Runtime.getRuntime().availableProcessors()}\nAndroid: ${Build.VERSION.RELEASE}\n" +
+                        "SIMD: " + (if (Build.SUPPORTED_ABIS[0].startsWith("arm")) "NEON real" else "NEON traducido a SSE (NEON_2_SSE.h)") + "\n"
+                val marca = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val ok = ImageSaver.guardarTexto(this, "mediciones_$marca.csv", "text/csv", csv) and
+                        ImageSaver.guardarTexto(this, "info_dispositivo_$marca.txt", "text/plain", info)
+                if (ok) "Benchmark terminado. Archivos en Download/Laboratorio12/" else "Benchmark terminado, error al guardar"
+            } catch (e: Exception) {
+                "Error en el benchmark: ${e.message}"
+            } finally {
+                midiendo = false   // pase lo que pase, se reanuda el analisis de la camara
+            }
+            // El analisis ya se reanudo: se avisa con un Toast porque la barra de texto se sobrescribe enseguida
             runOnUiThread {
-                txtStats.text = if (ok) "Benchmark terminado. Archivos en Download/Laboratorio12/" else "Benchmark terminado, error al guardar"
+                txtStats.text = resultado
+                Toast.makeText(this, resultado, Toast.LENGTH_LONG).show()
             }
         }
     }

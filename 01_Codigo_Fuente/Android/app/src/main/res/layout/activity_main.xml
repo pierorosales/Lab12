@@ -78,9 +78,9 @@
             </RadioGroup>
 
             <TextView android:id="@+id/txtT1" android:layout_width="wrap_content" android:layout_height="wrap_content"
-                android:textColor="#FFFFFF" android:text="T1 = 50" />
+                android:textColor="#FFFFFF" android:text="T1 = 80" />
             <SeekBar android:id="@+id/sbT1" android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:max="441" android:progress="50" />
+                android:max="441" android:progress="80" />
 
             <TextView android:id="@+id/txtT2" android:layout_width="wrap_content" android:layout_height="wrap_content"
                 android:textColor="#FFFFFF" android:text="T2 (T en binario) = 120" />

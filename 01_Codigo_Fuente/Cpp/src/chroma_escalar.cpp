@@ -9,7 +9,10 @@ Const hacer_const(const Params& p) {
     Const c;
     int t2 = p.t2 < 0 ? 0 : p.t2;
     int t1 = p.t1 < 0 ? 0 : p.t1;
-    if (p.algoritmo == GRADUAL && t1 >= t2) t1 = t2 > 0 ? t2 - 1 : 0;  // exige T1 < T2 (ec. 6)
+    if (p.algoritmo == GRADUAL) {  // exige T1 < T2 (ec. 6)
+        if (t2 < 1) t2 = 1;        // con T2 = 0 no hay intervalo: T2 = 1 equivale a binario con T = 0
+        if (t1 >= t2) t1 = t2 - 1;
+    }
     c.t1sq = t1 * t1;
     c.t2sq = t2 * t2;
     int den = c.t2sq - c.t1sq;

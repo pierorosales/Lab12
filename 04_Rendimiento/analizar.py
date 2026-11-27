@@ -6,7 +6,8 @@ Uso:
   python analizar.py --csv mediciones.csv --dispositivo "Pixel 6 API 34 (emulador arm64)" \
                      --nucleos 4 --simd-real si --salida .
 
-Todos los numeros del PDF salen del CSV; nada esta escrito a mano.
+Los tiempos, speedups y comparaciones del PDF se calculan a partir del CSV. Los GB/s
+son una estimacion (13 bytes por pixel) y las explicaciones de causas son hipotesis.
 Requiere: pip install pandas numpy matplotlib reportlab
 """
 import argparse, os
@@ -44,6 +45,19 @@ est["cv_pct"] = 100 * est.desv / est.promedio
 est["mpix_s"] = est.apply(lambda r: (df[df.resolucion == r.resolucion].pixeles.iloc[0] / 1e6) / (r.mediana / 1000), axis=1)
 est["gb_s"] = est.mpix_s * 13 / 1000   # 8 B leidos (I y F) + 4 B (O) + 1 B (mascara) por pixel
 est.to_csv(os.path.join(args.salida, "estadisticas.csv"), index=False, float_format="%.5f")
+n_rep = int(est.n.iloc[0])
+
+# Control de la base: el secuencial deberia rendir parecido (Mpix/s) en todas las resoluciones.
+# Si una se aleja mas de 25% de la mediana, sus speedups no son fiables.
+dudosas = []
+for alg in ALG:
+    s = est[(est.algoritmo == alg) & (est.implementacion == "secuencial")]
+    ref = s.mpix_s.median()
+    for r in s.itertuples():
+        if abs(r.mpix_s / ref - 1) > 0.25:
+            dudosas.append(f"{r.resolucion} {alg} ({r.mpix_s:.0f} Mpix/s; mediana entre resoluciones: {ref:.0f})")
+if dudosas:
+    print("AVISO: base secuencial inconsistente, conviene repetir el benchmark:", "; ".join(dudosas))
 
 def fila(res, alg, impl, hilos=1, modo="-"):
     s = est[(est.resolucion == res) & (est.algoritmo == alg) & (est.implementacion == impl) &
@@ -110,7 +124,7 @@ datos, etq = [], []
 for impl, h, m in cfgs:
     d = df[(df.resolucion == res_caja) & (df.algoritmo == "gradual") & (df.implementacion == impl) & (df.hilos == h) & (df.modo_hilos == m)]
     datos.append(d.tiempo_ms.values); etq.append(f"{impl}\n{h}h" if h > 1 else impl)
-ax.boxplot(datos, tick_labels=etq); ax.set_yscale("log"); ax.set_ylabel("ms por cuadro (30 repeticiones)")
+ax.boxplot(datos, tick_labels=etq); ax.set_yscale("log"); ax.set_ylabel(f"ms por cuadro ({n_rep} repeticiones)")
 ax.set_title(f"Variabilidad entre repeticiones - {res_caja}, gradual"); ax.grid(axis="y", alpha=.3)
 fig.tight_layout(); fig.savefig(os.path.join(graf, "variabilidad.png"), dpi=150); plt.close(fig)
 
@@ -136,7 +150,8 @@ simd_txt = ("intrinsecos NEON ejecutados en hardware ARM" if args.simd_real == "
             "los intrinsecos NEON se traducen a instrucciones SSE con NEON_2_SSE.h (el equipo es x86_64), por lo que el SIMD medido es SSE y no NEON real")
 R += [Paragraph("1. Condiciones de la medicion", H2),
       Paragraph(f"Dispositivo: <b>{args.dispositivo}</b> ({nuc}). Aqui {simd_txt}. "
-                f"Cada configuracion se ejecuto 3 veces de calentamiento (no se cuentan) y luego {int(est.n.iloc[0])} repeticiones. "
+                f"Tras un calentamiento inicial se hicieron {n_rep} rondas; en cada ronda todas las configuraciones se miden una vez, "
+                "cada una precedida por una ejecucion de calentamiento que no se cuenta. "
                 "Se mide solo el tiempo del algoritmo (funcion procesar); la adquisicion y la visualizacion se miden aparte en la aplicacion. "
                 "Como los tiempos tienen picos por el sistema operativo, se usa la <b>mediana</b> para calcular el speedup y se reportan tambien promedio, desviacion estandar y mejor tiempo. "
                 "Speedup = mediana secuencial / mediana de la implementacion. La version secuencial se compilo con la vectorizacion automatica desactivada.", P)]
@@ -166,28 +181,66 @@ sp_p = fila(rp, "gradual", "hibrida", hmax, "pool"); ss_p = fila(rp, "gradual", 
 sp_g = fila(rg, "gradual", "hibrida", hmax, "pool"); ss_g = fila(rg, "gradual", "hibrida", hmax, "crear_cada_cuadro")
 seq_g = fila(rg, "gradual", "secuencial")
 mejor_global = est[(est.resolucion == rg) & (est.algoritmo == "gradual")].sort_values("mediana").iloc[0]
+mejor_bin = est[(est.resolucion == rg) & (est.algoritmo == "binario")].sort_values("mediana").iloc[0]
 cv_max = est.cv_pct.max()
+
+# Multithreading: speedup segun el numero de hilos (pool) y conclusion segun las cifras
+def por_hilos(impl):
+    s = est[(est.resolucion == rg) & (est.algoritmo == "gradual") & (est.implementacion == impl) &
+            (est.modo_hilos == "pool")].sort_values("hilos")
+    return ", ".join(f"{int(r.hilos)} hilos: {r.speedup:.2f}" for r in s.itertuples())
+
+if mt_g.speedup > 1.15:
+    concl_mt = f"Sin SIMD hay ganancia por paralelismo en {rg}"
+    concl_mt += ", mayor que en la resolucion mas pequena. " if mt_g.speedup > 1.1 * mt_p.speedup else ". "
+else:
+    concl_mt = (f"Sin SIMD casi no hay ganancia en {rg}. El CSV no permite saber la causa; son posibles la falta de "
+                "nucleos libres, el costo de sincronizar o un limite de memoria. ")
+
+# Pool contra crear hilos: se comparan TODAS las combinaciones, no solo un caso
+cmp_h = est[est.hilos > 1].pivot_table(index=["resolucion", "algoritmo", "implementacion", "hilos"],
+                                       columns="modo_hilos", values="mediana")
+razon = cmp_h["crear_cada_cuadro"] / cmp_h["pool"]
+gana_pool = int((razon > 1.05).sum()); gana_crear = int((razon < 0.95).sum())
+similar = len(razon) - gana_pool - gana_crear
+concl_pool = ("En estas mediciones el pool resulta mejor con mas frecuencia, y es el que usa la app por defecto."
+              if gana_pool > gana_crear else
+              "En estas mediciones el pool no muestra una ventaja general sobre crear los hilos en cada cuadro.")
+
+# Cuello de botella: si el binario mueve bastantes mas datos, la memoria no frena al gradual
+rel_mem = mejor_bin.gb_s / mejor_global.gb_s
+if rel_mem > 1.2:
+    concl_mem = ("Como el mismo equipo mueve bastantes mas datos por segundo en binario, la memoria no es lo que frena "
+                 "al gradual: su limite parece estar en el calculo (conversion a float y mezcla por canal).")
+elif rel_mem >= 0.8:
+    concl_mem = ("Las dos cifras son parecidas aunque el gradual calcula mas, lo que es compatible con un limite de "
+                 "memoria o cache; para confirmarlo habria que medir el ancho de banda del equipo.")
+else:
+    concl_mem = "El binario resulta mas lento que el gradual, algo inesperado: conviene repetir las mediciones."
+
 R += [Paragraph("4. Analisis", H2)]
+if dudosas:
+    R += [Paragraph("<b>Atencion.</b> La version secuencial rinde de forma muy distinta segun la resolucion en: "
+                    + "; ".join(dudosas) + ". Los speedups de esos casos no son fiables; conviene repetir el benchmark.", P)]
 R += [Paragraph(f"<b>SIMD.</b> En {rg} (gradual) la version SIMD tarda {simd_g.mediana:.2f} ms contra {seq_g.mediana:.2f} ms de la secuencial: speedup {simd_g.speedup:.2f}. "
                 f"En binario el speedup SIMD es {simd_b.speedup:.2f}. Cada instruccion procesa 16 pixeles, pero el speedup no llega a 16 porque hay que desentrelazar (vld4q), ensanchar a 16 y 32 bits para no desbordar al sumar los cuadrados, y volver a entrelazar al guardar. "
                 "El caso gradual hace mas trabajo por pixel (conversion a float y mezcla en 16 bits), por eso su aceleracion es distinta a la del binario.", P),
       Paragraph(f"<b>Multithreading.</b> En {rg} el mejor multithreading (sin SIMD) fue con {int(mt_g.hilos)} hilos ({mt_g.modo_hilos}) con speedup {mt_g.speedup:.2f}, y el hibrido con {int(hy_g.hilos)} hilos ({hy_g.modo_hilos}) llego a {hy_g.speedup:.2f}. "
                 f"En {rp} el mejor multithreading dio {mt_p.speedup:.2f} y el hibrido {hy_p.speedup:.2f}. "
-                + ("Hay ganancia real por paralelismo: el trabajo por hilo es mayor que el costo de crear/sincronizar, y la ganancia crece con la resolucion. "
-                   if mt_g.speedup > 1.15 else
-                   "Casi no hay ganancia: los hilos solo ayudan si hay nucleos libres y trabajo suficiente por hilo; si no, el costo de sincronizar se come el beneficio. ")
-                + "Pasar de pocos a muchos hilos deja de mejorar cuando se supera el numero de nucleos fisicos.", P),
-      Paragraph(f"<b>Costo de crear hilos.</b> En la hibrida con {hmax} hilos, crear los hilos en cada cuadro cuesta {ss_p.mediana:.3f} ms contra {sp_p.mediana:.3f} ms con pool en {rp} ({ss_p.mediana/sp_p.mediana:.1f} veces), "
-                f"y {ss_g.mediana:.3f} ms contra {sp_g.mediana:.3f} ms en {rg} ({ss_g.mediana/sp_g.mediana:.1f} veces). "
-                "Crear un hilo es una llamada al sistema operativo (reservar pila, registrarlo en el planificador) y ese costo es fijo; en imagenes pequenas pesa mucho porque el algoritmo ya es muy rapido. "
-                "Por eso la app usa un pool persistente por defecto y deja la opcion de crear hilos cada cuadro solo para comparar.", P),
-      Paragraph(f"<b>Cuello de botella.</b> La mejor configuracion en {rg} proceso {mejor_global.mpix_s:.0f} Mpix/s, es decir unos {mejor_global.gb_s:.1f} GB/s de memoria (13 bytes por pixel: 8 leidos, 5 escritos). "
-                "El algoritmo hace muy pocas operaciones por byte que mueve, entonces al acelerar el calculo con SIMD y varios hilos el limite pasa a ser el ancho de banda de memoria y la cache, no la ALU. "
-                "Esto explica que sumar hilos o vectorizar mas no escale de forma lineal. Ademas, en la aplicacion completa el tiempo del algoritmo es solo una parte: tambien cuentan la copia y giro del cuadro de la camara (adquisicion), el llenado de los bitmaps (visualizacion) y el dibujo de la UI. "
+                + concl_mt +
+                f"Speedup en {rg} con pool, multithreading: {por_hilos('multithreading')}; hibrida: {por_hilos('hibrida')}.", P),
+      Paragraph(f"<b>Costo de crear hilos.</b> De {len(razon)} combinaciones (resolucion, algoritmo, implementacion, hilos), comparando medianas, el pool fue mas de 5% mas rapido en {gana_pool}, crear los hilos en cada cuadro en {gana_crear} y en {similar} la diferencia no paso de 5%. "
+                f"La razon crear/pool va de {razon.min():.2f} a {razon.max():.2f}. "
+                f"Ejemplo, hibrida gradual con {hmax} hilos: {ss_p.mediana:.3f} ms creando contra {sp_p.mediana:.3f} ms con pool en {rp}, y {ss_g.mediana:.3f} ms contra {sp_g.mediana:.3f} ms en {rg}. "
+                "Crear un hilo requiere llamadas al sistema operativo (reservar pila, registrarlo en el planificador), un costo que no depende del tamano de la imagen y pesa mas cuanto menos dura el algoritmo. "
+                + concl_pool, P),
+      Paragraph(f"<b>Cuello de botella.</b> En {rg} la mejor configuracion gradual proceso {mejor_global.mpix_s:.0f} Mpix/s (unos {mejor_global.gb_s:.1f} GB/s) y la mejor binaria {mejor_bin.mpix_s:.0f} Mpix/s (unos {mejor_bin.gb_s:.1f} GB/s), estimando 13 bytes por pixel (8 leidos, 5 escritos). "
+                + concl_mem +
+                " Ademas, en la aplicacion completa el tiempo del algoritmo es solo una parte: tambien cuentan la copia y giro del cuadro de la camara (adquisicion), el llenado de los bitmaps (visualizacion) y el dibujo de la UI. "
                 "La app muestra esos tiempos por separado (Algoritmo / Adquisicion / Visualizacion / Total / FPS). Los FPS reales los limita la camara (normalmente 30 FPS) aunque el algoritmo sea mas rapido.", P),
-      Paragraph(f"<b>Variabilidad.</b> El coeficiente de variacion (desviacion/promedio) llega hasta {cv_max:.0f}% en alguna configuracion, sobre todo en tiempos muy cortos o con hilos, porque el planificador del sistema, otros procesos y la frecuencia del CPU cambian entre repeticiones. "
-                "Por eso se usan 30 repeticiones y la mediana, que es menos sensible a esos picos que el promedio.", P),
-      Paragraph("<b>Equivalencia de resultados.</b> Las cuatro implementaciones dan imagenes identicas bit a bit (tests/test_equivalencia.cpp compara 1944 casos con tamanos no multiplos de 16, distintos colores y umbrales). Contra la formula matematica en doble precision la diferencia maxima es de 1 nivel de 255, por el redondeo a 8 bits.", P),
+      Paragraph(f"<b>Variabilidad.</b> El coeficiente de variacion (desviacion/promedio) llega hasta {cv_max:.0f}% en alguna configuracion, y puede deberse al planificador del sistema, a otros procesos o a cambios de frecuencia del CPU entre repeticiones. "
+                f"Por eso se usan {n_rep} repeticiones y la mediana, que es menos sensible a esos picos que el promedio.", P),
+      Paragraph("<b>Equivalencia de resultados.</b> Se comprueba aparte, no con este CSV: tests/test_equivalencia.cpp exige que las cuatro implementaciones den imagenes identicas bit a bit (con tamanos no multiplos de 16, distintos colores y umbrales) y que la diferencia con la formula en doble precision no pase de 1 nivel de 255.", P),
       Paragraph("5. Limitaciones", H2),
       Paragraph("Las mediciones usan una escena sintetica reproducible (no la camara) para que las implementaciones se comparen con la misma entrada. "
                 "Los resultados dependen del dispositivo, y en un emulador tambien del equipo anfitrion; no se pueden extrapolar a un celular real.", P)]

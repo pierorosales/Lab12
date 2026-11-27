@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
             stbi_write_png((d + "/Originales/escena_0" + std::to_string(e + 1) + ".png").c_str(), w, h, 4, src.data(), w * 4);
             for (int alg = 0; alg < 2; ++alg) {
                 Params p; p.algoritmo = alg; p.r0 = 20; p.g0 = 200; p.b0 = 35;
-                p.t1 = 50; p.t2 = alg == BINARIO ? 110 : 150;
+                p.t1 = 80; p.t2 = alg == BINARIO ? 110 : 150;  // T1 = 80 cubre las zonas oscuras del verde
                 procesar(src.data(), bg.data(), dst.data(), mask.data(), n, p, true, 4, false);
                 mascara_a_rgba(mask.data(), mrgba.data(), n);
                 std::string tag = std::string(alg == BINARIO ? "binario" : "gradual") + "_0" + std::to_string(e + 1) + ".png";

@@ -15,6 +15,13 @@ std::string benchmark_csv(int reps, int max_hilos) {
     for (int h = 2; h <= max_hilos; h *= 2) hilos_lista.push_back(h);
     if (hilos_lista.empty()) hilos_lista.push_back(2);
 
+    struct Config { const char* impl; bool simd, mt; int hilos; bool spawn; };
+    std::vector<Config> configs = {{"secuencial", false, false, 1, false}, {"simd", true, false, 1, false}};
+    for (int h : hilos_lista) for (int spawn = 0; spawn < 2; ++spawn) {
+        configs.push_back({"multithreading", false, true, h, spawn != 0});
+        configs.push_back({"hibrida", true, true, h, spawn != 0});
+    }
+
     std::string csv = "resolucion,pixeles,algoritmo,implementacion,simd,multithreading,hilos,modo_hilos,repeticion,tiempo_ms\n";
     char fila[256];
     for (const Res& r : resoluciones) {
@@ -24,24 +31,25 @@ std::string benchmark_csv(int reps, int max_hilos) {
         fondo_sintetico(bg.data(), r.w, r.h);
         for (int alg = 0; alg < 2; ++alg) {
             Params p; p.algoritmo = alg; p.r0 = 20; p.g0 = 200; p.b0 = 35; p.t1 = 60; p.t2 = 140;
-            auto medir = [&](const char* impl, bool simd, bool mt, int hilos, bool spawn) {
-                for (int w = 0; w < 3; ++w) procesar(src.data(), bg.data(), dst.data(), mask.data(), n, p, simd, hilos, spawn);  // calentamiento
-                for (int k = 0; k < reps; ++k) {
+            auto correr = [&](const Config& q) {
+                procesar(src.data(), bg.data(), dst.data(), mask.data(), n, p, q.simd, q.hilos, q.spawn);
+            };
+            for (int w = 0; w < 3; ++w) for (const Config& q : configs) correr(q);  // calentamiento inicial
+            // Por rondas: cada ronda mide una vez TODAS las configuraciones, asi un cambio de
+            // frecuencia o de carga del equipo afecta a todas por igual (tambien a la base
+            // secuencial). El orden rota para que ninguna tenga siempre la misma antecesora.
+            for (int k = 0; k < reps; ++k)
+                for (size_t i = 0; i < configs.size(); ++i) {
+                    const Config& q = configs[(i + k) % configs.size()];
+                    correr(q);  // calentamiento propio (no se mide)
                     double t0 = ahora_ms();
-                    procesar(src.data(), bg.data(), dst.data(), mask.data(), n, p, simd, hilos, spawn);
+                    correr(q);
                     double t1 = ahora_ms();
                     snprintf(fila, sizeof fila, "%dx%d,%zu,%s,%s,%d,%d,%d,%s,%d,%.5f\n", r.w, r.h, n,
-                             alg == BINARIO ? "binario" : "gradual", impl, simd, mt, hilos,
-                             hilos <= 1 ? "-" : (spawn ? "crear_cada_cuadro" : "pool"), k, t1 - t0);
+                             alg == BINARIO ? "binario" : "gradual", q.impl, q.simd, q.mt, q.hilos,
+                             q.hilos <= 1 ? "-" : (q.spawn ? "crear_cada_cuadro" : "pool"), k, t1 - t0);
                     csv += fila;
                 }
-            };
-            medir("secuencial", false, false, 1, false);
-            medir("simd", true, false, 1, false);
-            for (int h : hilos_lista) for (int spawn = 0; spawn < 2; ++spawn) {
-                medir("multithreading", false, true, h, spawn);
-                medir("hibrida", true, true, h, spawn);
-            }
         }
     }
     return csv;

@@ -28,6 +28,10 @@ int main() {
             if (rep == 0) { p.r0 = 0; p.g0 = 255; p.b0 = 0; }
             p.t2 = 1 + rand() % 440; p.t1 = rand() % p.t2;
             if (rep == 1) { p.t1 = 0; p.t2 = 441; }
+            if (rep == 2) {  // caso limite T2 = 0; el primer pixel es el color de referencia (D = 0)
+                p.t1 = 0; p.t2 = 0;
+                src[0] = p.r0; src[1] = p.g0; src[2] = p.b0;
+            }
             std::vector<uint8_t> ref(4 * n), refm(n);
             procesar(src.data(), bg.data(), ref.data(), refm.data(), n, p, false, 1, false);
             // contra formula matematica en double
